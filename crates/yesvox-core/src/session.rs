@@ -1713,7 +1713,11 @@ impl Session {
             PlaybackSource::Original if volume_match => self.ab_matched_input(),
             PlaybackSource::Original => self.input().cloned(),
             PlaybackSource::Processed => self.output().cloned(),
-            PlaybackSource::CompareSnapshot if volume_match => self.ab_matched_compare_snapshot(),
+            // Editing a treatment invalidates B. Without a measurable target
+            // level, audition C at its own level until the next render.
+            PlaybackSource::CompareSnapshot if volume_match => self
+                .ab_matched_compare_snapshot()
+                .or_else(|| self.compare_snapshot().cloned()),
             PlaybackSource::CompareSnapshot => self.compare_snapshot().cloned(),
             PlaybackSource::Reblend => self.reblend(reblend_amount),
             PlaybackSource::Difference => self.difference(),
