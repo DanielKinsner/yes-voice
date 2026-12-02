@@ -21,8 +21,7 @@ impl YesVoxApp {
     }
 
     pub(super) fn leave_special_audition(&mut self) {
-        if self.ab == AbView::CompareSnapshot
-            || self.auditioning_reblend
+        if self.auditioning_reblend
             || (self.ab == AbView::Processed && self.session.output().is_none())
         {
             let side = if self.session.output().is_some() {
@@ -118,14 +117,36 @@ impl YesVoxApp {
             PANEL,
             BORDER_DIM,
         );
+        let processed = self.session.output().is_some();
+        let pinned = self.session.compare_snapshot().is_some();
         workspace_label(
             ui,
             c,
-            rect(140.0, 150.0, 850.0, 60.0),
+            rect(140.0, 150.0, 585.0, 60.0),
             &self.source_name,
             34.0,
             TEXT,
         );
+        if pinned
+            && outline_action(
+                ui,
+                c,
+                rect(748.0, 150.0, 142.0, 50.0),
+                "Clear pin",
+                !self.busy(),
+            )
+        {
+            self.clear_compare_snapshot();
+        }
+        if outline_action(
+            ui,
+            c,
+            rect(906.0, 150.0, 188.0, 50.0),
+            if pinned { "Replace pin" } else { "Pin preview" },
+            processed && self.ab == AbView::Processed && !self.busy(),
+        ) {
+            self.pin_compare_snapshot();
+        }
         if outline_action(
             ui,
             c,
@@ -157,7 +178,6 @@ impl YesVoxApp {
             self.auditioning_reblend = false;
             self.play_pause_audible();
         }
-        let processed = self.session.output().is_some();
         for (label, side, x, enabled) in [
             (
                 "Original",
@@ -166,7 +186,11 @@ impl YesVoxApp {
                 self.session.input().is_some(),
             ),
             ("Processed", AbView::Processed, 462.0, processed),
+            ("Pinned", AbView::CompareSnapshot, 624.0, pinned),
         ] {
+            if side == AbView::CompareSnapshot && !pinned {
+                continue;
+            }
             let selected = enabled && self.ab == side;
             if button(
                 ui,
@@ -183,7 +207,7 @@ impl YesVoxApp {
         let mut matched = self.volume_match;
         if ui
             .put(
-                c.rect(rect(654.0, 268.0, 220.0, 56.0)),
+                c.rect(rect(if pinned { 800.0 } else { 654.0 }, 268.0, 220.0, 56.0)),
                 egui::Checkbox::new(
                     &mut matched,
                     egui::RichText::new("Volume Match").size(c.v(19.0)),
@@ -445,6 +469,14 @@ impl YesVoxApp {
         c: CanvasMap,
         bounds: egui::Rect,
     ) {
+        // A pinned audition can differ from the render Export Vocal writes.
+        // Let the user explicitly adopt it before offering the export.
+        if self.ab == AbView::CompareSnapshot && self.session.can_restore_compare_snapshot() {
+            if action_button(ui, c, bounds, "Use pinned preview", !self.busy()) {
+                self.restore_pinned_preview();
+            }
+            return;
+        }
         let enabled = !self.busy() && self.session.output().is_some();
         if action_button(ui, c, bounds, "Export Vocal", enabled) {
             self.export_vocal();

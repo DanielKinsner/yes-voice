@@ -197,19 +197,15 @@ impl VocalProcessor for DeHum {
                 self.retune(nudged);
             }
 
-            for ch in 0..buffer.channel_count() {
+            for (ch, cascade) in self.cascades.iter_mut().enumerate() {
                 let samples = buffer.channel_mut(ch);
-                // SAFETY-free split: clone the cascade out to satisfy the borrow
-                // checker, process, write back.
-                let mut cascade = std::mem::take(&mut self.cascades[ch]);
                 for s in &mut samples[start..end] {
                     let mut y = *s;
-                    for notch in &mut cascade {
+                    for notch in cascade.iter_mut() {
                         y = notch.process(y);
                     }
                     *s = y;
                 }
-                self.cascades[ch] = cascade;
             }
             start = end;
         }

@@ -1374,10 +1374,20 @@ impl YesVoxApp {
         if self.session.pin_compare_snapshot() {
             self.bump_audio_generation();
             self.set_ab_view(AbView::CompareSnapshot);
-            self.status = "Pinned C snapshot".to_owned();
+            self.status = "Preview pinned".to_owned();
         } else {
             self.status = "Render before pinning C".to_owned();
         }
+    }
+
+    fn restore_pinned_preview(&mut self) {
+        if self.edits_locked() || !self.session.restore_compare_snapshot() {
+            return;
+        }
+        self.commit_edit("restore_pinned_preview");
+        self.isolation_check = None;
+        self.set_ab_view(AbView::Processed);
+        self.status = "Pinned preview and treatment restored".to_owned();
     }
 
     fn clear_compare_snapshot(&mut self) {
@@ -1387,11 +1397,15 @@ impl YesVoxApp {
         self.session.clear_compare_snapshot();
         self.bump_audio_generation();
         if self.ab == AbView::CompareSnapshot {
-            self.set_ab_view(AbView::Processed);
+            self.set_ab_view(if self.session.output().is_some() {
+                AbView::Processed
+            } else {
+                AbView::Original
+            });
         } else {
             self.refresh_playback_source();
         }
-        self.status = "Cleared C snapshot".to_owned();
+        self.status = "Pinned preview cleared".to_owned();
     }
 
     /// Play/pause the current audible source, opening the cpal device on first use. A device
@@ -2607,6 +2621,24 @@ impl YesVoxApp {
             "Reblend",
             TEXT_MUTED,
         );
+        if !self.busy()
+            && self.session.can_restore_compare_snapshot()
+            && self.outline_button(
+                ui,
+                painter,
+                c,
+                rect(
+                    l.monitor.left() + 24.0,
+                    l.monitor.top() + 202.0,
+                    184.0,
+                    36.0,
+                ),
+                "Use pinned preview",
+                "advanced_use_pinned",
+            )
+        {
+            self.restore_pinned_preview();
+        }
         let reblend_bar = rect(
             l.monitor.left() + 108.0,
             l.monitor.top() + 158.0,
@@ -7377,10 +7409,21 @@ mod tests {
         click(&mut app, &ctx, 527.0, 292.0);
         assert_eq!(app.ab, AbView::Processed);
 
+        let first_preview = app.session.output().unwrap().channel(0).to_vec();
+        click(&mut app, &ctx, 989.0, 174.0); // Pin preview
+        assert_eq!(app.ab, AbView::CompareSnapshot);
+
         click(&mut app, &ctx, 210.0, 829.0);
         assert_eq!(app.session.settings().content_mode, ContentMode::Voiceover);
         assert_eq!(app.ab, AbView::Original);
         assert!(app.session.output().is_none());
+        click(&mut app, &ctx, 703.0, 292.0); // Pinned
+        click(&mut app, &ctx, 829.0, 292.0); // Volume Match
+        assert!(app.volume_match);
+        assert_eq!(app.ab, AbView::CompareSnapshot);
+        assert_eq!(app.audible_buffer().unwrap().channel(0), first_preview);
+        assert_ne!(app.session.input().unwrap().channel(0), first_preview);
+        click(&mut app, &ctx, 375.0, 292.0); // Original
         click(&mut app, &ctx, 1588.0, 349.0);
         assert!(
             app.export_job.is_none() && !output.exists(),
@@ -7389,8 +7432,17 @@ mod tests {
 
         click(&mut app, &ctx, 1170.0, 292.0);
         pump_until_idle(&mut app);
-        assert!(app.session.output().is_some());
-        click(&mut app, &ctx, 1588.0, 349.0);
+        assert_ne!(app.session.output().unwrap().channel(0), first_preview);
+        click(&mut app, &ctx, 703.0, 292.0);
+        assert!(
+            painted_text(frame(&mut app, &ctx, Default::default())).contains("Use pinned preview")
+        );
+        click(&mut app, &ctx, 1588.0, 349.0); // Use pinned preview
+        assert_eq!(app.ab, AbView::Processed);
+        assert_eq!(app.session.settings().content_mode, ContentMode::Singing);
+        assert_eq!(app.session.output().unwrap().channel(0), first_preview);
+        assert!(app.render_job.is_none() && app.export_job.is_none() && !output.exists());
+        click(&mut app, &ctx, 1588.0, 349.0); // Export Vocal
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while app.export_job.is_some() && std::time::Instant::now() < deadline {
             app.pump_jobs(&ctx);
@@ -7399,6 +7451,14 @@ mod tests {
         assert!(app.status.starts_with("Exported"), "{}", app.status);
         let exported = read_audio(&output).expect("decode exported vocal");
         assert_eq!(exported.frames(), sample_rate as usize / 2);
+        assert!(
+            exported
+                .channel(0)
+                .iter()
+                .zip(&first_preview)
+                .all(|(written, pinned)| (written - pinned).abs() < 3e-7),
+            "the exported 24-bit samples must match the chosen preview within dither tolerance"
+        );
         assert_eq!(std::fs::read(&source).unwrap(), original_bytes);
 
         click(&mut app, &ctx, 1210.0, 723.0);
@@ -7455,6 +7515,26 @@ mod tests {
         let advanced = painted_text_rects(frame(&mut app, &ctx, Default::default()));
         assert_switch_label(&advanced, "Standard", standard_segment);
         assert_switch_label(&advanced, "Advanced", advanced_segment);
+        assert!(advanced.iter().any(|(text, _)| text == "C Snapshot"));
+        app.undo();
+        assert_eq!(app.session.settings().content_mode, ContentMode::Voiceover);
+        assert!(app.session.output().is_none());
+        let monitor = AdvancedLayout::new().monitor;
+        click(
+            &mut app,
+            &ctx,
+            monitor.left() + 100.0,
+            monitor.top() + 220.0,
+        );
+        assert_eq!(app.session.settings().content_mode, ContentMode::Singing);
+        assert_eq!(app.session.output().unwrap().channel(0), first_preview);
+        let standard_center = standard_segment.center();
+        click(&mut app, &ctx, standard_center.x, standard_center.y);
+        click(&mut app, &ctx, 703.0, 292.0);
+        assert_eq!(app.ab, AbView::CompareSnapshot);
+        click(&mut app, &ctx, 819.0, 174.0); // Clear pin
+        assert_eq!(app.ab, AbView::Processed);
+        assert!(app.session.compare_snapshot().is_none());
 
         std::fs::remove_file(output).unwrap();
         std::fs::remove_file(source).unwrap();

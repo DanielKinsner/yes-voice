@@ -1,14 +1,21 @@
 # YesVox — build status & pick-up guide
 
-> Resume-from-anywhere snapshot. Last updated **2026-11-23** (the Aug 25 RC.3 /
-> brand work and the Nov 14 Import / Standard view, built on two machines, are
-> merged on `main`; see the newest entry). Before that, **2026-08-25** (RC.3 packaging,
+> Last updated **2026-12-01** for pinned preview comparison.
+> On **2026-11-23** the Aug 25 RC.3 /
+> brand work and the Nov 14 Import / Standard view, built on two machines, were
+> merged on `main`. Before that, **2026-08-25** (RC.3 packaging,
 > neural-boundary hardening, and YES-suite brand unification executed; installer
 > build and local install/render/uninstall smoke are now one fail-closed command).
 > For product intent
 > read [`product.md`](product.md) first; for the build plan see
 > [`plans/2026-06-29-feat-yesvox-v1-restoration-workstation-plan.md`](plans/2026-06-29-feat-yesvox-v1-restoration-workstation-plan.md);
 > for the GUI target see [`ui/yesvox-v1-ui-reference.md`](ui/yesvox-v1-ui-reference.md).
+
+## 2026-12-01 - Compare vocal treatments
+
+- Standard and Advanced share a pinned preview for the current vocal. In Standard, choose **Pin preview**, change the treatment and use **Update Preview** to compare Original, Processed and Pinned. **Replace pin** keeps the new render. **Clear pin** discards the reference.
+- **Use pinned preview** makes the pinned treatment editable again and restores its exact processed audio for export. It keeps the current destination and encoding. Undo returns to the later treatment settings.
+- After a treatment edit, Volume Match plays the pinned audio at its own level. Once a processed preview exists it supplies the comparison level again.
 
 ## 2026-11-23 — Two machines' work merged
 
