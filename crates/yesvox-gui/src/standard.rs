@@ -469,6 +469,14 @@ impl YesVoxApp {
         c: CanvasMap,
         bounds: egui::Rect,
     ) {
+        // A pinned audition can differ from the render Export Vocal writes.
+        // Let the user explicitly adopt it before offering the export.
+        if self.ab == AbView::CompareSnapshot && self.session.can_restore_compare_snapshot() {
+            if action_button(ui, c, bounds, "Use pinned preview", !self.busy()) {
+                self.restore_pinned_preview();
+            }
+            return;
+        }
         let enabled = !self.busy() && self.session.output().is_some();
         if action_button(ui, c, bounds, "Export Vocal", enabled) {
             self.export_vocal();

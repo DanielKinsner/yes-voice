@@ -10,6 +10,7 @@
 //! methods; nothing about the UI knows DSP.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::analysis::{analyze, AnalysisError, AnalysisReport, ContentGuess};
 use crate::audio::AudioBuffer;
@@ -676,8 +677,8 @@ pub struct Session {
     preset: Preset,
     input: Option<AudioBuffer>,
     report: Option<AnalysisReport>,
-    output: Option<AudioBuffer>,
-    compare_snapshot: Option<AudioBuffer>,
+    output: Option<Arc<AudioBuffer>>,
+    compare_snapshot: Option<PinnedPreview>,
     cards: [Card; STAGE_COUNT],
     finish_cards: FinishCards,
     transient_cards: TransientCards,
@@ -713,6 +714,11 @@ pub struct Session {
     /// When true, render proceeds even if the preflight estimate is over budget
     /// (the explicit user override).
     allow_over_budget: bool,
+    readouts: RenderReadouts,
+}
+
+#[derive(Clone, Default)]
+struct RenderReadouts {
     /// The neural→light fallback reason from the last render, if any (#33).
     engine_note: Option<String>,
     /// The engine the last successful render actually used (#20/W1), `None`
@@ -722,6 +728,13 @@ pub struct Session {
     dehum_tracked_hz: f32,
     /// Last successful render's De-ess HF reduction handed to Breath, in dB.
     deess_hf_reduction_db: f32,
+}
+
+#[derive(Clone)]
+struct PinnedPreview {
+    audio: Arc<AudioBuffer>,
+    treatment: SessionSnapshot,
+    readouts: RenderReadouts,
 }
 
 /// An opaque snapshot of a [`Session`]'s **settings state** — the fields undo/redo
@@ -792,10 +805,7 @@ impl Session {
             neural_model: crate::neural::default_model_path(),
             available_memory_override: None,
             allow_over_budget: false,
-            engine_note: None,
-            last_engine: None,
-            dehum_tracked_hz: 0.0,
-            deess_hf_reduction_db: 0.0,
+            readouts: RenderReadouts::default(),
         }
     }
 
@@ -929,14 +939,14 @@ impl Session {
         track: bool,
     ) {
         self.dehum.set(nominal, harmonics, q, track);
-        self.dehum_tracked_hz = 0.0;
+        self.readouts.dehum_tracked_hz = 0.0;
         self.output = None;
     }
 
     /// Last successful render's De-hum tracked fundamental in Hz, or `0.0` when
     /// no De-hum render has produced a readout yet.
     pub fn dehum_tracked_frequency(&self) -> f32 {
-        self.dehum_tracked_hz
+        self.readouts.dehum_tracked_hz
     }
 
     /// Advanced De-reverb strength and tail-preservation tier.
@@ -965,14 +975,14 @@ impl Session {
     /// engine's voice-preserving clamp ranges.
     pub fn set_deess_settings(&mut self, mode: DeEssMode, ess_ratio: f32, min_gain: f32) {
         self.deess.set(mode, ess_ratio, min_gain);
-        self.deess_hf_reduction_db = 0.0;
+        self.readouts.deess_hf_reduction_db = 0.0;
         self.output = None;
     }
 
     /// Last successful render's De-ess HF reduction in dB after stage mix, or
     /// `0.0` before a De-ess render has produced a readout.
     pub fn deess_hf_reduction_db(&self) -> f32 {
-        self.deess_hf_reduction_db
+        self.readouts.deess_hf_reduction_db
     }
 
     /// Advanced Breath attenuation in dB.
@@ -989,7 +999,7 @@ impl Session {
 
     /// Last successful render's De-ess HF reduction handed to Breath, in dB.
     pub fn breath_shared_hf_reduction_db(&self) -> f32 {
-        self.deess_hf_reduction_db
+        self.readouts.deess_hf_reduction_db
     }
 
     /// Set a visible Standard card's amount. Finish sub-controls that share
@@ -1360,7 +1370,7 @@ impl Session {
         self.deess = DeEssAdvanced::for_preset(self.preset);
         self.breath = BreathAdvanced::for_preset(self.preset);
         self.loudness_override = None;
-        self.deess_hf_reduction_db = 0.0;
+        self.readouts.deess_hf_reduction_db = 0.0;
     }
 
     /// Open and analyze a vocal. The content toggle stays user-authoritative —
@@ -1376,8 +1386,8 @@ impl Session {
         self.report = Some(report);
         self.output = None;
         self.compare_snapshot = None;
-        self.dehum_tracked_hz = 0.0;
-        self.deess_hf_reduction_db = 0.0;
+        self.readouts.dehum_tracked_hz = 0.0;
+        self.readouts.deess_hf_reduction_db = 0.0;
         // Default the export target from the opened file (FILE panel), as the mock
         // shows ("Lead Vocal" → "Lead Vocal_YesVox" beside the source's folder).
         if self.output_dir.is_none() {
@@ -1620,21 +1630,25 @@ impl Session {
 
     /// Output integrated loudness (LUFS), once rendered.
     pub fn output_lufs(&self) -> Option<f32> {
-        self.output.as_ref().and_then(integrated_lufs)
+        self.output().and_then(integrated_lufs)
     }
 
     /// The processed output buffer, once rendered.
     pub fn output(&self) -> Option<&AudioBuffer> {
-        self.output.as_ref()
+        self.output.as_deref()
     }
 
-    /// Pin the current processed output as Advanced compare slot C. A later render
+    /// Pin the current processed audio and the treatment that produced it. A later render
     /// becomes B while C stays fixed until replaced or a new file is opened.
     pub fn pin_compare_snapshot(&mut self) -> bool {
         let Some(output) = self.output.as_ref() else {
             return false;
         };
-        self.compare_snapshot = Some(output.clone());
+        self.compare_snapshot = Some(PinnedPreview {
+            audio: Arc::clone(output),
+            treatment: self.snapshot(),
+            readouts: self.readouts.clone(),
+        });
         true
     }
 
@@ -1645,7 +1659,35 @@ impl Session {
 
     /// The pinned Advanced compare slot C, if one exists.
     pub fn compare_snapshot(&self) -> Option<&AudioBuffer> {
-        self.compare_snapshot.as_ref()
+        self.compare_snapshot.as_ref().map(|pin| pin.audio.as_ref())
+    }
+
+    fn restorable_pin(&self) -> Option<&PinnedPreview> {
+        self.compare_snapshot.as_ref().filter(|pin| {
+            self.output
+                .as_ref()
+                .is_none_or(|current| !Arc::ptr_eq(current, &pin.audio))
+        })
+    }
+
+    /// Whether recalling the pin would replace a different or stale current preview.
+    pub fn can_restore_compare_snapshot(&self) -> bool {
+        self.restorable_pin().is_some()
+    }
+
+    /// Make the pin the current editable, exportable treatment. Keep the
+    /// current output preferences and worker budget. The pin stays available.
+    pub fn restore_compare_snapshot(&mut self) -> bool {
+        let Some(mut pin) = self.restorable_pin().cloned() else {
+            return false;
+        };
+        pin.treatment.settings.export = self.settings.export.clone();
+        pin.treatment.output_format = self.output_format;
+        pin.treatment.workers = self.workers;
+        self.restore_snapshot(&pin.treatment);
+        self.output = Some(pin.audio);
+        self.readouts = pin.readouts;
+        true
     }
 
     /// The dry input — the "A" / "Original" side of the A/B compare.
@@ -1770,8 +1812,8 @@ impl Session {
         self.loudness_override = snapshot.loudness_override;
         self.output_format = snapshot.output_format;
         self.output = None;
-        self.dehum_tracked_hz = 0.0;
-        self.deess_hf_reduction_db = 0.0;
+        self.readouts.dehum_tracked_hz = 0.0;
+        self.readouts.deess_hf_reduction_db = 0.0;
     }
 
     /// Re-analyze the rendered output and return the bottom-strip Vocal Isolation
@@ -1943,25 +1985,27 @@ impl Session {
             .map_err(|_| SessionError::Canceled)?;
         let dehum_tracked_hz = built.chain.dehum.tracked_frequency();
         let deess_hf_reduction_db = built.chain.last_shared_hf_db;
-        self.output = Some(buffer);
-        self.engine_note = engine_note;
-        self.last_engine = Some(engine);
-        self.dehum_tracked_hz = dehum_tracked_hz;
-        self.deess_hf_reduction_db = deess_hf_reduction_db;
+        self.output = Some(Arc::new(buffer));
+        self.readouts = RenderReadouts {
+            engine_note,
+            last_engine: Some(engine),
+            dehum_tracked_hz,
+            deess_hf_reduction_db,
+        };
         Ok(())
     }
 
     /// A user-presentable note when the last render fell back from the neural
     /// engine to the light engine (#33), else `None`.
     pub fn engine_note(&self) -> Option<&str> {
-        self.engine_note.as_deref()
+        self.readouts.engine_note.as_deref()
     }
 
     /// The engine word (`"Neural"` / `"Light"`) the last successful render
     /// actually used, or `None` before any render — the GUI build stamp paints
     /// this so a neural→light fallback is visible (#20/W1).
     pub fn last_engine_label(&self) -> Option<&'static str> {
-        self.last_engine.map(Engine::label)
+        self.readouts.last_engine.map(Engine::label)
     }
 
     /// Export the last render to `path` (never-overwrites, returns the written
@@ -2012,7 +2056,7 @@ impl Session {
 /// thread (#22). Produced by [`Session::prepare_export`].
 pub struct PreparedExport {
     target: PathBuf,
-    buffer: AudioBuffer,
+    buffer: Arc<AudioBuffer>,
     opts: ExportOptions,
 }
 
@@ -2606,6 +2650,62 @@ mod tests {
     }
 
     #[test]
+    fn recalling_a_pin_restores_treatment_and_audio_but_keeps_export_choices() {
+        let path = temp("recall-pin");
+        degraded_fixture(&path);
+        let mut s = Session::new();
+        s.open(&path).unwrap();
+        s.select_preset(Preset::NATURAL_VOCAL);
+        s.set_dereverb_settings(0.18, 0.94);
+        s.set_flow_amount(0.4);
+        s.render().unwrap();
+        let tracked = s.dehum_tracked_frequency();
+        let engine = s.last_engine_label();
+        assert!(s.pin_compare_snapshot());
+        assert!(!s.restore_compare_snapshot(), "already the current preview");
+
+        s.select_preset(Preset::PODCAST);
+        s.set_flow_amount(1.0);
+        s.set_dither(false);
+        s.set_bit_depth(Some(16));
+        s.set_output_format(OutputFormat::Flac);
+        s.set_output_name("chosen");
+        let target = s.export_target();
+        assert!(
+            s.restore_compare_snapshot(),
+            "can recover even before rerendering"
+        );
+        assert_eq!(s.preset(), Preset::NATURAL_VOCAL);
+        assert_eq!(s.dereverb_settings(), (0.18, 0.94));
+        assert_eq!(s.flow_amount(), 0.4);
+        assert_eq!(s.last_engine_label(), engine);
+        assert_eq!(s.dehum_tracked_frequency(), tracked);
+        assert_eq!(s.export_target(), target);
+        assert_eq!(s.settings().export.bit_depth_override, Some(16));
+        assert!(!s.settings().export.dither);
+        assert!(std::ptr::eq(
+            s.output().unwrap(),
+            s.compare_snapshot().unwrap()
+        ));
+        assert!(s.prepare_export().is_ok());
+        s.render().unwrap();
+        assert_eq!(
+            s.output().unwrap().channel(0),
+            s.compare_snapshot().unwrap().channel(0),
+            "rerendering the recalled settings reproduces the pin"
+        );
+
+        s.open(&path).unwrap();
+        assert!(s.compare_snapshot().is_none());
+        assert!(
+            !s.restore_compare_snapshot(),
+            "a new import starts with no pin"
+        );
+        assert!(s.output().is_none());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn volume_match_brings_compare_snapshot_to_current_processed_loudness() {
         let in_path = temp("compare-c-vmatch");
         degraded_fixture(&in_path);
@@ -2925,7 +3025,12 @@ mod tests {
 
     fn direct_output(samples: Vec<f32>) -> Session {
         let mut s = Session::new();
-        s.output = Some(AudioBuffer::new(SR, 24, SampleEncoding::Int, vec![samples]));
+        s.output = Some(Arc::new(AudioBuffer::new(
+            SR,
+            24,
+            SampleEncoding::Int,
+            vec![samples],
+        )));
         s
     }
 

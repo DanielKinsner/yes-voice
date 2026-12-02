@@ -14,6 +14,7 @@
 ## 2026-12-01 - Compare vocal treatments
 
 - Standard and Advanced share a pinned preview for the current vocal. In Standard, choose **Pin preview**, change the treatment and use **Update Preview** to compare Original, Processed and Pinned. **Replace pin** keeps the new render. **Clear pin** discards the reference.
+- **Use pinned preview** makes the pinned treatment editable again and restores its exact processed audio for export. It keeps the current destination and encoding. Undo returns to the later treatment settings.
 - After a treatment edit, Volume Match plays the pinned audio at its own level. Once a processed preview exists it supplies the comparison level again.
 
 ## 2026-11-23 — Two machines' work merged
